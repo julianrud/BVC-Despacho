@@ -657,6 +657,42 @@ firebase.initializeApp({
 const db = firebase.firestore();
 const metaRef = db.collection('meta').doc('contador');
 
+// ── NUMERACIÓN POR AÑO ──
+// Desde 2027 la numeración de servicios arranca en 1 cada 1° de enero.
+// El contador (meta/contador) guarda el último número y el año al que pertenece;
+// si no tiene año, es de 2026.
+function anioActual(){return new Date().getFullYear();}
+function ultimoDelAnio(d){
+  const anioMeta=d.anio||2026;
+  return anioMeta===anioActual()?(d.ultimo||0):0;
+}
+// Año al que pertenece un servicio (según la fecha que figura en el mensaje o en ts)
+function anioDe(s){
+  let a=null;
+  if(s.msg){const m=s.msg.match(/Fecha[^0-9]+\d{2}\/\d{2}\/(\d{4})/);if(m)a=m[1];}
+  if(!a&&s.ts){const m=String(s.ts).match(/\d{2}\/\d{2}\/(\d{4})/);if(m)a=m[1];}
+  return a||'s/a';
+}
+// Clave para no contar dos veces un mismo servicio (varios móviles = mismo número), separada por año
+function claveServicio(s){return s.num?anioDe(s)+'-'+s.num:String(s.id);}
+// Fecha y hora del servicio en milisegundos (para ordenar el historial)
+function ordenServicio(s){
+  const fd=((s.msg||'').match(/Fecha[^0-9]+(\d{2})\/(\d{2})\/(\d{4})/)||String(s.ts||'').match(/(\d{2})\/(\d{2})\/(\d{4})/));
+  if(!fd) return s.id||0;
+  const hm=((s.msg||'').match(/Hora[^0-9]+(\d{1,2}):(\d{2})/)||String(s.ts||'').match(/(\d{1,2}):(\d{2})/))||[0,0,0];
+  return new Date(+fd[3],+fd[2]-1,+fd[1],+hm[1],+hm[2]).getTime();
+}
+// Rango, cantidad y faltantes de números, año por año
+function analizarNumeracion(sv){
+  const porAnio={};
+  sv.forEach(s=>{const n=Number(s.num);if(n&&!isNaN(n)){const a=anioDe(s);(porAnio[a]=porAnio[a]||new Set()).add(n);}});
+  return Object.keys(porAnio).sort().map(a=>{
+    const set=porAnio[a],arr=[...set].sort((x,y)=>x-y),faltan=[];
+    for(let i=arr[0];i<=arr[arr.length-1];i++){if(!set.has(i))faltan.push(i);}
+    return {anio:a,min:arr[0],max:arr[arr.length-1],cant:arr.length,faltan};
+  });
+}
+
 let servicios=[];
 let ultimoServicio=0;
 
@@ -668,7 +704,8 @@ agregarMovil();
 setHoraAhora();
 
 metaRef.get().then(snap=>{
-  if(snap.exists){ ultimoServicio=snap.data().ultimo||0; if(ultimoServicio>0) document.getElementById('num-servicio').value=ultimoServicio+1; }
+  if(snap.exists){ ultimoServicio=ultimoDelAnio(snap.data()); }
+  document.getElementById('num-servicio').value=ultimoServicio+1;
 });
 
 db.collection('servicios').orderBy('id','desc').onSnapshot(snapshot=>{
@@ -717,7 +754,7 @@ function chkOtroTipo(){
 
 async function autoServicio(){
   const snap=await metaRef.get();
-  const ultimo=snap.exists?(snap.data().ultimo||0):0;
+  const ultimo=snap.exists?ultimoDelAnio(snap.data()):0;
   document.getElementById('num-servicio').value=ultimo+1;
   actualizarPreview();
 }
@@ -775,11 +812,15 @@ async function enviarWhatsApp(){
   const url='https://api.whatsapp.com/send?text='+encodeURIComponent(msg);
   const esCelular=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
   if(esCelular){
+    // En celular la página se cierra al ir a WhatsApp: hay que guardar ANTES de salir
+    // (máx. 5 s de espera para que una mala señal no impida abrir WhatsApp)
+    mostrarToast('⏳ Guardando...');
+    await Promise.race([guardarServicio(msg),new Promise(r=>setTimeout(r,5000))]);
     window.location.href=url;
   } else {
-    window.open(url,'_blank');
+    window.open(url,'_blank'); // tiene que ser inmediato o el navegador bloquea la ventana
+    guardarServicio(msg);
   }
-  guardarServicio(msg);
 }
 
 async function soloGuardar(){
@@ -795,7 +836,28 @@ function copiarMensaje(){
   navigator.clipboard.writeText(msg).then(()=>mostrarToast('✓ Copiado al portapapeles'));
 }
 
+let guardandoServicio=false;
+
+// Un servicio es duplicado si TODO es igual: número, fecha y hora, tipo, lugar, móviles,
+// personal, folio y libro (el mensaje contiene todos esos datos). Mismo número con otros
+// móviles u otro personal NO cuenta como duplicado (servicios complejos).
+function buscarDuplicado(reg){
+  const norm=t=>(t||'').replace(/\s+/g,' ').trim();
+  const mismo=(a,b)=>JSON.stringify([...(a||[])].sort())===JSON.stringify([...(b||[])].sort());
+  return servicios.find(s=>
+    (s.num||null)===(reg.num||null) &&
+    norm(s.msg)===norm(reg.msg) &&
+    norm(s.tipo)===norm(reg.tipo) &&
+    norm(s.ts)===norm(reg.ts) &&
+    norm(s.cargo)===norm(reg.cargo) &&
+    norm(s.chofer)===norm(reg.chofer) &&
+    mismo(s.moviles,reg.moviles) &&
+    mismo(s.componentes,reg.componentes)
+  );
+}
+
 async function guardarServicio(msg){
+  if(guardandoServicio) return 'en-curso';
   const numServ=parseInt(document.getElementById('num-servicio').value)||null;
   let tipo=document.getElementById('tipo-servicio').value;
   if(tipo==='Otro') tipo=document.getElementById('otro-tipo').value.trim();
@@ -818,18 +880,27 @@ async function guardarServicio(msg){
     cargo,chofer,componentes,msg,
     ts:tsServicio
   };
+  const dup=buscarDuplicado(reg);
+  if(dup){
+    mostrarToast('⚠ Ya existe un servicio idéntico (N° '+(dup.num||'—')+'). No se guardó de nuevo.');
+    return 'duplicado';
+  }
+  guardandoServicio=true;
   try{
     await db.collection('servicios').add(reg);
-    if(numServ){ await metaRef.set({ultimo:numServ},{merge:true}); ultimoServicio=numServ; }
+    const anioServ=parseInt((fechaForm||'').split('-')[0])||anioActual();
+    if(numServ&&anioServ===anioActual()){ await metaRef.set({ultimo:numServ,anio:anioActual()},{merge:true}); ultimoServicio=numServ; }
     mostrarToast('✓ Servicio registrado y sincronizado');
-  }catch(e){ mostrarToast('⚠ Error: '+e.message); }
+    return 'ok';
+  }catch(e){ mostrarToast('⚠ Error: '+e.message); return 'error'; }
+  finally{ guardandoServicio=false; }
 }
 
 function renderResumen(){
   const cont=document.getElementById('resumen-lista');
   if(!servicios.length){cont.innerHTML='<div class="empty-state">— SIN SERVICIOS REGISTRADOS —</div>';return;}
   // Ordenar por número de servicio descendente
-  const ordenados=[...servicios].sort((a,b)=>(b.num||0)-(a.num||0));
+  const ordenados=[...servicios].sort((a,b)=>(ordenServicio(b)-ordenServicio(a))||((b.num||0)-(a.num||0)));
   cont.innerHTML=ordenados.map(s=>`
     <div class="resumen-card" onclick="cargarServicio(${s.id})">
       <button class="btn-borrar-r" onclick="event.stopPropagation();borrarServicio(${s.id})">×</button>
@@ -909,24 +980,23 @@ function renderDashboard(){
 
   const vistos=new Set();
   const sv=servicios.filter(s=>{
-    const key=s.num?String(s.num):String(s.id);
+    const key=claveServicio(s);
     if(vistos.has(key)) return false;
     vistos.add(key); return true;
   });
   const total=sv.length;
 
-  // Total real por rango de números
-  const nums=sv.map(s=>s.num).filter(n=>n&&!isNaN(n)).map(Number).sort((a,b)=>a-b);
-  const primerNum=nums.length?nums[0]:null;
-  const ultimoNum=nums.length?nums[nums.length-1]:null;
-  const totalReal=primerNum&&ultimoNum?ultimoNum-primerNum+1:total;
+  // Total real por rango de números (año por año)
+  const numInfo=analizarNumeracion(sv);
+  const cantNums=numInfo.reduce((x,i)=>x+i.cant,0);
+  const ultInfo=numInfo.length?numInfo[numInfo.length-1]:null;
+  const primerNum=ultInfo?ultInfo.min:null;
+  const ultimoNum=ultInfo?ultInfo.max:null;
+  const rangoTxt=numInfo.map(i=>numInfo.length>1?`${i.anio}: ${i.min}–${i.max}`:`${i.min}–${i.max}`).join(' · ');
+  const totalReal=numInfo.length?numInfo.reduce((x,i)=>x+(i.max-i.min+1),0)+(total-cantNums):total;
   const cantFaltantes=totalReal-total;
   const faltantes=[];
-  if(primerNum&&ultimoNum){
-    for(let i=primerNum;i<=ultimoNum;i++){
-      if(!nums.includes(i)) faltantes.push(i);
-    }
-  }
+  numInfo.forEach(i=>i.faltan.forEach(n=>faltantes.push(numInfo.length>1?`${n} (${i.anio})`:n)));
   const tipoMap={},movilMap={},cargoMap={},integranteMap={};
 
   sv.forEach(s=>{
@@ -969,11 +1039,11 @@ function renderDashboard(){
   const infoEl=document.getElementById('dash-faltantes-info');
   const listaEl=document.getElementById('dash-faltantes-lista');
   if(faltantes.length===0){
-    infoEl.textContent=primerNum?`Rango ${primerNum}–${ultimoNum} · Todos los servicios están registrados ✓`:'Sin datos suficientes';
+    infoEl.textContent=primerNum?`Rango ${rangoTxt} · Todos los servicios están registrados ✓`:'Sin datos suficientes';
     infoEl.style.color='#1D9E75';
     listaEl.innerHTML='';
   } else {
-    infoEl.textContent=`Rango ${primerNum}–${ultimoNum} · Faltan ${cantFaltantes} servicios sin cargar:`;
+    infoEl.textContent=`Rango ${rangoTxt} · Faltan ${cantFaltantes} servicios sin cargar:`;
     infoEl.style.color='var(--gris-texto)';
     listaEl.innerHTML=`<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;">${faltantes.map(n=>`<span style="background:var(--gris-oscuro);border:1px solid var(--rojo);border-radius:3px;padding:3px 10px;font-family:var(--fuente-mono);font-size:12px;color:var(--rojo);">${n}</span>`).join('')}</div>`;
   }
